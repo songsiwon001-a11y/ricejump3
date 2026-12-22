@@ -56,9 +56,9 @@
     <audio id="rice-stop-130-audio" src="밥좀그만!(130rice).mp3"></audio>
     <audio id="story-audio" src="story.wav" loop></audio>
     <audio id="invalid-code-audio" src="invelid_code.wav"></audio>
-    <audio id="midi-audio" src="time_stop_rice.mid" loop></audio>
+    <audio id="bell-audio" src="bell.wav"></audio>
 
-    <div id="game-container" class="relative w-full max-w-4xl h-[600px] bg-sky-400 border-4 border-black overflow-hidden shadow-2xl flex flex-col">
+    <script src="https://cdn.jsdelivr.net/npm/midi-parser-js@4.0.4/src/main.js"></script>
         <div id="ui-bar" class="absolute top-0 left-0 w-full h-14 bg-black/70 px-4 flex items-center justify-between z-10 text-[10px] md:text-xs font-bold text-yellow-300 hidden">
             <div>STAGE: <span id="ui-stage">1</span></div>
             <div>SCORE: <span id="ui-score">0</span></div>
@@ -268,70 +268,115 @@
         let audioCtx = null;
         let audioDest = null;
         let audioSources = {};
-        let midiTimer = null;
+
+        let parsedMidiNotes = [];
+        let midiBuffer = null;
+        let bellBuffer = null;
+        let activeMidiTimeouts = [];
 
         const audioElements = {};
         document.querySelectorAll('audio').forEach(el => audioElements[el.id] = el);
 
+        async function loadMidiAndBell() {
+            try {
+                if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+                const bellRes = await fetch('bell.wav');
+                const bellArrayBuffer = await bellRes.arrayBuffer();
+                bellBuffer = await audioCtx.decodeAudioData(bellArrayBuffer);
+
+                const midiRes = await fetch('time_stop_rice.mid');
+                const midiArrayBuffer = await midiRes.arrayBuffer();
+
+                if (window.MidiParser) {
+                    const midiUint8 = new Uint8Array(midiArrayBuffer);
+                    const parsed = MidiParser.parse(midiUint8);
+                    extractNotesFromParsedMidi(parsed);
+                }
+            } catch (err) {}
+        }
+
+        function extractNotesFromParsedMidi(parsed) {
+            parsedMidiNotes = [];
+            if (!parsed || !parsed.track) return;
+
+            let ticksPerQuarter = parsed.timeDivision || 480;
+            let tempo = 500000;
+
+            parsed.track.forEach(track => {
+                let currentTick = 0;
+                track.event.forEach(evt => {
+                    currentTick += evt.deltaTime;
+                    if (evt.type === 255 && evt.metaType === 81 && evt.data) {
+                        tempo = evt.data;
+                    }
+                    if (evt.type === 9 && evt.data && evt.data[1] > 0) {
+                        let noteNumber = evt.data[0];
+                        let timeInMs = (currentTick / ticksPerQuarter) * (tempo / 1000);
+                        parsedMidiNotes.push({ note: noteNumber, time: timeInMs });
+                    }
+                });
+            });
+
+            parsedMidiNotes.sort((a, b) => a.time - b.time);
+        }
+
+        function playBellNote(noteNumber) {
+            if (!audioCtx || !bellBuffer) return;
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            let freq = 440 * Math.pow(2, (noteNumber - 69) / 12);
+            let rate = freq / 670.0;
+
+            let source = audioCtx.createBufferSource();
+            source.buffer = bellBuffer;
+            source.playbackRate.value = rate;
+
+            let gain = audioCtx.createGain();
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+
+            source.connect(gain);
+            gain.connect(audioCtx.destination);
+            if (audioDest) gain.connect(audioDest);
+
+            source.start();
+        }
+
         function playNaturalMidiLoop() {
-            const midiAudio = audioElements['midi-audio'];
-            if (midiAudio) {
-                midiAudio.currentTime = 0;
-                midiAudio.loop = true;
-                midiAudio.play().catch(() => playSyntheticFallbackMidi());
+            stopNaturalMidiLoop();
+            if (!parsedMidiNotes || parsedMidiNotes.length === 0) {
+                loadMidiAndBell().then(() => scheduleMidiLoop());
             } else {
-                playSyntheticFallbackMidi();
+                scheduleMidiLoop();
             }
         }
 
-        function playSyntheticFallbackMidi() {
-            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-            if (audioCtx.state === 'suspended') audioCtx.resume();
+        function scheduleMidiLoop() {
+            if (!player.timeStopped && !player.permanentTimeStop) return;
+            if (parsedMidiNotes.length === 0) return;
 
-            const notes = [261.63, 293.66, 329.63, 349.23, 392.00, 440.00, 493.88, 523.25];
-            let noteIdx = 0;
+            let totalDuration = parsedMidiNotes[parsedMidiNotes.length - 1].time + 500;
 
-            function scheduleNextNote() {
-                if (!player.timeStopped && !player.permanentTimeStop) return;
+            parsedMidiNotes.forEach(noteEvt => {
+                let tid = setTimeout(() => {
+                    if (player.timeStopped || player.permanentTimeStop) {
+                        playBellNote(noteEvt.note);
+                    }
+                }, noteEvt.time);
+                activeMidiTimeouts.push(tid);
+            });
 
-                const osc = audioCtx.createOscillator();
-                const gain = audioCtx.createGain();
-                const filter = audioCtx.createBiquadFilter();
-
-                osc.type = 'triangle';
-                osc.frequency.setValueAtTime(notes[noteIdx], audioCtx.currentTime);
-
-                filter.type = 'lowpass';
-                filter.frequency.setValueAtTime(1400, audioCtx.currentTime);
-
-                gain.gain.setValueAtTime(0.18, audioCtx.currentTime);
-                gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
-
-                osc.connect(filter);
-                filter.connect(gain);
-                gain.connect(audioCtx.destination);
-                if (audioDest) gain.connect(audioDest);
-
-                osc.start();
-                osc.stop(audioCtx.currentTime + 0.3);
-
-                noteIdx = (noteIdx + 1) % notes.length;
-                midiTimer = setTimeout(scheduleNextNote, 220);
-            }
-
-            scheduleNextNote();
+            let loopTid = setTimeout(() => {
+                if (player.timeStopped || player.permanentTimeStop) {
+                    playNaturalMidiLoop();
+                }
+            }, Math.max(totalDuration, 1000));
+            activeMidiTimeouts.push(loopTid);
         }
 
         function stopNaturalMidiLoop() {
-            const midiAudio = audioElements['midi-audio'];
-            if (midiAudio) {
-                midiAudio.pause();
-                midiAudio.currentTime = 0;
-            }
-            if (midiTimer) {
-                clearTimeout(midiTimer);
-                midiTimer = null;
-            }
+            activeMidiTimeouts.forEach(clearTimeout);
+            activeMidiTimeouts = [];
         }
 
         function setupAudioRecording() {
@@ -414,6 +459,7 @@
 
         function initWebAudio() {
             setupAudioRecording();
+            loadMidiAndBell();
             Object.values(audioElements).forEach(a => {
                 a.play().then(() => { if (a.id !== 'bgm-title') a.pause(); }).catch(() => {});
             });
